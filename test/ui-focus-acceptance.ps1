@@ -1,11 +1,44 @@
+﻿[CmdletBinding(DefaultParameterSetName = 'Run')]
 param(
-  [Parameter(Mandatory = $true)]
+  [Parameter(Mandatory = $true, ParameterSetName = 'Run')]
   [string]$WorkspacePath,
+  [Parameter(Mandatory = $true, ParameterSetName = 'Run')]
+  [ValidateRange(1, 2147483647)]
+  [int]$CodeProcessId,
+  [Parameter(ParameterSetName = 'Run')]
   [switch]$InvokeTerminalAction,
-  [switch]$DoubleClickFromBackground
+  [Parameter(ParameterSetName = 'Run')]
+  [switch]$DoubleClickFromBackground,
+  [Parameter(Mandatory = $true, ParameterSetName = 'Validate')]
+  [switch]$ValidateOnly
 )
 
 $ErrorActionPreference = 'Stop'
+$projectRoot = Split-Path -Parent $PSScriptRoot
+$bridge = Join-Path $projectRoot 'scripts\bridges\codex\notify-vscode.ps1'
+$notificationModule = Join-Path $projectRoot 'source\notification.js'
+$uiModule = Join-Path $projectRoot 'source\notification-ui.js'
+$selectionPath = Join-Path $PSScriptRoot 'ui-focus-selection.ps1'
+foreach ($required in @($bridge, $notificationModule, $uiModule, $selectionPath)) {
+  if (-not (Test-Path -LiteralPath $required -PathType Leaf)) { throw "UI acceptance dependency is missing: $required" }
+}
+. $selectionPath
+
+$messageBase64 = & node -e "const n=require(process.argv[1]);const e=n.parseCodexNotification({type:'agent-turn-complete','thread-id':'a','turn-id':'b'});process.stdout.write(Buffer.from(e.message,'utf8').toString('base64'))" $notificationModule
+if ($LASTEXITCODE -ne 0) { throw 'Could not read the notification message from source.' }
+$message = [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String(($messageBase64 -join '').Trim()))
+$targetLabelBase64 = & node -e "const ui=require(process.argv[1]);process.stdout.write(Buffer.from(ui.TERMINAL_ACTION,'utf8').toString('base64'))" $uiModule
+if ($LASTEXITCODE -ne 0) { throw 'Could not read the terminal action from source.' }
+$targetLabel = [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String(($targetLabelBase64 -join '').Trim()))
+if ($ValidateOnly) {
+  $sample = "${message}（通知 1）"
+  if ((Get-NewNumberedNotificationName -BeforeNames @() -AfterNames @($sample) -BaseMessage $message) -ne $sample) {
+    throw 'The numbered notification selector did not accept the current source message.'
+  }
+  Write-Output 'PASS: UI acceptance paths and selectors are ready.'
+  return
+}
+
 Add-Type -AssemblyName UIAutomationClient
 Add-Type -AssemblyName UIAutomationTypes
 Add-Type @'
@@ -20,8 +53,10 @@ public static class CodexNotifierUiProbe {
 }
 '@
 
-$window = Get-Process Code -ErrorAction Stop | Where-Object { $_.MainWindowHandle -ne 0 } | Select-Object -First 1
-if (-not $window) { throw 'No visible VS Code window is available for acceptance.' }
+$window = Get-Process -Id $CodeProcessId -ErrorAction Stop
+if ($window.ProcessName -ne 'Code' -or $window.MainWindowHandle -eq 0) {
+  throw "Process $CodeProcessId is not a visible VS Code window."
+}
 if ($InvokeTerminalAction -or $DoubleClickFromBackground) {
   trap { [void][CodexNotifierUiProbe]::ShowWindow($window.MainWindowHandle, 9); throw }
   [void][CodexNotifierUiProbe]::ShowWindow($window.MainWindowHandle, 6)
@@ -34,6 +69,25 @@ if ($InvokeTerminalAction -or $DoubleClickFromBackground) {
   $before = [CodexNotifierUiProbe]::GetForegroundWindow()
 }
 
+$windowElements = @([System.Windows.Automation.AutomationElement]::RootElement.FindAll(
+  [System.Windows.Automation.TreeScope]::Children,
+  [System.Windows.Automation.Condition]::TrueCondition
+) | Where-Object { $_.Current.ProcessId -eq $window.Id })
+if ($windowElements.Count -ne 1) { throw "Expected one VS Code window for process $($window.Id); found $($windowElements.Count)." }
+$windowElement = $windowElements[0]
+
+$searchRoot = if ($DoubleClickFromBackground) { [System.Windows.Automation.AutomationElement]::RootElement } else { $windowElement }
+$notificationPattern = '^' + [regex]::Escape($message) + '(?:（通知 [1-9][0-9]*）)?$'
+function Get-VisibleNotificationElements {
+  param($Root, [int]$ProcessId)
+  $elements = $Root.FindAll([System.Windows.Automation.TreeScope]::Descendants, [System.Windows.Automation.Condition]::TrueCondition)
+  @($elements | Where-Object {
+    try { $_.Current.ProcessId -eq $ProcessId -and $_.Current.Name -match $notificationPattern }
+    catch { $false }
+  })
+}
+$beforeNames = @(Get-VisibleNotificationElements -Root $searchRoot -ProcessId $window.Id | ForEach-Object { $_.Current.Name })
+
 $threadId = "focus-ui-$([guid]::NewGuid().ToString('N'))"
 $turnId = 'double-click-focus'
 $payload = @{
@@ -43,39 +97,30 @@ $payload = @{
   cwd = (Resolve-Path -LiteralPath $WorkspacePath).Path
   'last-assistant-message' = 'Synthetic UI acceptance payload; must not be stored.'
 } | ConvertTo-Json -Compress
-
-$bridge = Join-Path $projectRoot 'scripts\bridges\codex\notify-vscode.ps1'
 & $bridge $payload -SkipLegacyNotifier
-if (-not $?) { throw 'The Codex notification bridge failed.' }
+if (-not $? -or ($LASTEXITCODE -and $LASTEXITCODE -ne 0)) { throw "The Codex notification bridge did not complete successfully: $LASTEXITCODE." }
 
-$messageBase64 = & node -e "const n=require('./source/notification');const e=n.parseCodexNotification({type:'agent-turn-complete','thread-id':'a','turn-id':'b'});process.stdout.write(Buffer.from(e.message,'utf8').toString('base64'))"
-$message = [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String(($messageBase64 -join '').Trim()))
-
-$windowElement = [System.Windows.Automation.AutomationElement]::RootElement.FindAll(
-  [System.Windows.Automation.TreeScope]::Children,
-  [System.Windows.Automation.Condition]::TrueCondition
-) | Where-Object { $_.Current.ProcessId -eq $window.Id } | Select-Object -First 1
-if (-not $windowElement) { throw 'Could not locate the VS Code window in UI Automation.' }
-
-$targetLabelBase64 = & node -e "const ui=require('./source/notification-ui');process.stdout.write(Buffer.from(ui.TERMINAL_ACTION,'utf8').toString('base64'))"
-$targetLabel = [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String(($targetLabelBase64 -join '').Trim()))
-$targetText = if ($InvokeTerminalAction) { $targetLabel } else { $message }
-$condition = New-Object System.Windows.Automation.PropertyCondition(
-  [System.Windows.Automation.AutomationElement]::NameProperty,
-  [string]$targetText,
-  [System.Windows.Automation.PropertyConditionFlags]::IgnoreCase
-)
-$searchRoot = if ($DoubleClickFromBackground) { [System.Windows.Automation.AutomationElement]::RootElement } else { $windowElement }
 $deadline = [DateTime]::UtcNow.AddSeconds(20)
 $notification = $null
 while (-not $notification -and [DateTime]::UtcNow -lt $deadline) {
-  $notification = $searchRoot.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $condition)
+  $visible = @(Get-VisibleNotificationElements -Root $searchRoot -ProcessId $window.Id)
+  $targetName = Get-NewNumberedNotificationName -BeforeNames $beforeNames -AfterNames @($visible | ForEach-Object { $_.Current.Name }) -BaseMessage $message
+  if ($targetName) {
+    $matches = @($visible | Where-Object { $_.Current.Name -eq $targetName })
+    if ($matches.Count -ne 1) { throw "The selected notification is not unique in VS Code process $($window.Id)." }
+    $notification = $matches[0]
+  }
   if (-not $notification) { Start-Sleep -Milliseconds 250 }
 }
 if (-not $notification) { throw 'The notification text was not found in the VS Code accessibility tree.' }
 
 if ($InvokeTerminalAction) {
-  $pattern = $notification.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern)
+  $walker = [System.Windows.Automation.TreeWalker]::ControlViewWalker
+  $parentOf = { param($element) $walker.GetParent($element) }.GetNewClosure()
+  $descendantsOf = { param($element) $element.FindAll([System.Windows.Automation.TreeScope]::Descendants, [System.Windows.Automation.Condition]::TrueCondition) }
+  $nameOf = { param($element) $element.Current.Name }
+  $targetAction = Find-ScopedNotificationAction -MessageElement $notification -TargetName $targetName -BaseMessage $message -ActionName $targetLabel -GetParent $parentOf -GetDescendants $descendantsOf -GetName $nameOf
+  $pattern = $targetAction.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern)
   $pattern.Invoke()
 } else {
   if ($DoubleClickFromBackground -and $notification.Current.IsOffscreen) {
@@ -100,6 +145,7 @@ $after = [CodexNotifierUiProbe]::GetForegroundWindow()
 
 [pscustomobject]@{
   notificationFound = $true
+  notificationName = $targetName
   interaction = if ($InvokeTerminalAction) { 'invoke-terminal-action' } elseif ($DoubleClickFromBackground) { "background-double-click-$x,$y" } else { "double-click-$x,$y" }
   foregroundBefore = $before.ToInt64()
   foregroundAfter = $after.ToInt64()
