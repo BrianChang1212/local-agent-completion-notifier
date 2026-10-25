@@ -23,7 +23,25 @@ async function activate(context) {
 
   let scanRunning = false;
   let scanRequested = false;
+  let notificationNumber = 0;
   const inFlight = new Set();
+
+  const presentWithoutBlockingScan = (filePath, show, complete, releaseClaimOnError) => {
+    void (async () => {
+      try {
+        await complete(await show());
+      } catch (error) {
+        if (releaseClaimOnError) {
+          await releaseReminderMarker(fs.promises, filePath).catch(() => {});
+        }
+        if (error && error.code !== 'ENOENT') {
+          output.appendLine(`Could not process ${path.basename(filePath)}: ${error.message}`);
+        }
+      } finally {
+        inFlight.delete(filePath);
+      }
+    })();
+  };
 
   const scanPending = async () => {
     if (scanRunning) {
@@ -41,6 +59,7 @@ async function activate(context) {
           const filePath = path.join(pendingDirectory, name);
           if (inFlight.has(filePath)) continue;
           inFlight.add(filePath);
+          let presentationStarted = false;
           try {
             const event = JSON.parse(await fs.promises.readFile(filePath, 'utf8'));
             if (!isPendingEvent(event)) {
@@ -65,44 +84,43 @@ async function activate(context) {
                 }
                 const markerPath = await claimReminderMarker(fs.promises, filePath);
                 if (!markerPath) continue;
-                try {
-                  await showCompletionReminder(vscode, event);
+                presentationStarted = true;
+                presentWithoutBlockingScan(filePath, () => showCompletionReminder(vscode, event, ++notificationNumber), async () => {
                   const providerName = event.provider === 'kiro' ? 'Kiro' : 'Codex';
                   output.appendLine(`Displayed a ${providerName} completion reminder without a terminal action because no unique terminal matched.`);
                   if (event.provider !== 'kiro') {
                     await fs.promises.unlink(filePath);
                     await releaseReminderMarker(fs.promises, filePath);
                   }
-                } catch (error) {
-                  await releaseReminderMarker(fs.promises, filePath).catch(() => {});
-                  throw error;
-                }
+                }, true);
                 continue;
               }
               const markerPath = event.schemaVersion === 2
                 ? await claimReminderMarker(fs.promises, filePath) : null;
               if (event.schemaVersion === 2 && !markerPath) continue;
-              try {
-                const focused = await showCompletionNotification(vscode, event, terminal);
+              presentationStarted = true;
+              presentWithoutBlockingScan(filePath, () => showCompletionNotification(vscode, event, terminal, ++notificationNumber), async (focused) => {
+                await fs.promises.unlink(filePath);
+                await releaseReminderMarker(fs.promises, filePath);
                 if (focused) {
-                  const terminalPid = await terminal.processId;
+                  let terminalPid = 'unavailable';
+                  try { terminalPid = await terminal.processId; } catch { terminalPid = 'unavailable'; }
                   output.appendLine(`Terminal focus: "${terminal.name}" (PID ${terminalPid}); active=${vscode.window.activeTerminal === terminal}`);
                 }
-              } catch (error) {
-                if (markerPath) await releaseReminderMarker(fs.promises, filePath).catch(() => {});
-                throw error;
-              }
+              }, Boolean(markerPath));
             } else {
-              await showCompletionNotification(vscode, event);
+              presentationStarted = true;
+              presentWithoutBlockingScan(filePath, () => showCompletionNotification(vscode, event, undefined, ++notificationNumber), async () => {
+                await fs.promises.unlink(filePath);
+                await releaseReminderMarker(fs.promises, filePath);
+              }, false);
             }
-            await fs.promises.unlink(filePath);
-            await releaseReminderMarker(fs.promises, filePath);
           } catch (error) {
             if (error && error.code !== 'ENOENT') {
               output.appendLine(`Could not process ${name}: ${error.message}`);
             }
           } finally {
-            inFlight.delete(filePath);
+            if (!presentationStarted) inFlight.delete(filePath);
           }
         }
       } while (scanRequested);

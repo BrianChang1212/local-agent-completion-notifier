@@ -7,6 +7,14 @@ const path = require('node:path');
 const Module = require('node:module');
 const test = require('node:test');
 
+async function waitFor(predicate) {
+  const deadline = Date.now() + 1000;
+  while (!predicate() && Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  return predicate();
+}
+
 test('unmatched Codex turn shows one reminder without a terminal action and consumes the event', async () => {
   const dataRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-unmatched-turn-'));
   const pendingRoot = path.join(dataRoot, 'pending');
@@ -47,8 +55,8 @@ test('unmatched Codex turn shows one reminder without a terminal action and cons
     delete require.cache[extensionPath];
     const { activate } = require('../source/extension');
     await activate({ subscriptions });
-    assert.deepEqual(messages, [['Codex 回合已結束，請查看對話結果。']]);
-    assert.equal(fs.existsSync(eventPath), false);
+    assert.deepEqual(messages, [['Codex 回合已結束，請查看對話結果。（通知 1）']]);
+    assert.equal(await waitFor(() => !fs.existsSync(eventPath)), true);
   } finally {
     for (const subscription of subscriptions) subscription.dispose();
     delete require.cache[extensionPath];
@@ -113,8 +121,9 @@ test('matched Codex turn offers a terminal action and switches only after select
     delete require.cache[extensionPath];
     const { activate } = require('../source/extension');
     await activate({ subscriptions });
+    assert.equal(await waitFor(() => calls.length === 3), true);
     assert.deepEqual(calls, ['切換至此 session terminal', 'focus window', 'show terminal']);
-    assert.equal(fs.existsSync(eventPath), false);
+    assert.equal(await waitFor(() => !fs.existsSync(eventPath)), true);
   } finally {
     for (const subscription of subscriptions) subscription.dispose();
     delete require.cache[extensionPath];
@@ -125,6 +134,162 @@ test('matched Codex turn offers a terminal action and switches only after select
     if (fs.existsSync(eventPath)) fs.unlinkSync(eventPath);
     const markerPath = `${eventPath}.reminded`;
     if (fs.existsSync(markerPath)) fs.unlinkSync(markerPath);
+    fs.rmdirSync(pendingRoot);
+    fs.rmdirSync(dataRoot);
+  }
+});
+
+test('a completed turn is consumed when terminal PID lookup fails after focus', async () => {
+  const dataRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-terminal-exit-'));
+  const pendingRoot = path.join(dataRoot, 'pending');
+  const eventPath = path.join(pendingRoot, 'thread_turn.json');
+  fs.mkdirSync(pendingRoot);
+  fs.writeFileSync(eventPath, JSON.stringify({
+    schemaVersion: 2,
+    id: 'thread:turn',
+    threadId: 'thread',
+    turnId: 'turn',
+    cwd: dataRoot,
+    completedAt: new Date().toISOString(),
+    sourceProcesses: [{ pid: 10, parentPid: 0, createdAt: new Date().toISOString() }],
+    title: 'Codex 回合已結束',
+    message: 'Codex 回合已結束，請查看對話結果。',
+  }));
+
+  const calls = [];
+  const terminal = {
+    name: 'Codex source',
+    get processId() { return Promise.reject(new Error('terminal exited')); },
+    show: () => calls.push('show terminal'),
+  };
+  const subscriptions = [];
+  const vscode = {
+    window: {
+      terminals: [terminal],
+      activeTerminal: terminal,
+      createOutputChannel: () => ({ appendLine() {}, dispose() {} }),
+      showInformationMessage: async (_message, action) => {
+        calls.push('show notification');
+        return action;
+      },
+    },
+    workspace: { workspaceFolders: [{ uri: { scheme: 'file', fsPath: dataRoot } }] },
+    commands: { executeCommand: async () => calls.push('focus window') },
+  };
+  const previousRoot = process.env.LOCAL_AGENT_COMPLETION_NOTIFIER_DATA_ROOT;
+  const originalLoad = Module._load;
+  const matcher = require('../source/terminal-matcher');
+  const originalMatcher = matcher.findMatchingTerminal;
+  const extensionPath = require.resolve('../source/extension');
+  process.env.LOCAL_AGENT_COMPLETION_NOTIFIER_DATA_ROOT = dataRoot;
+  matcher.findMatchingTerminal = async () => terminal;
+  Module._load = function (request, parent, isMain) {
+    if (request === 'vscode') return vscode;
+    return originalLoad.call(this, request, parent, isMain);
+  };
+
+  try {
+    delete require.cache[extensionPath];
+    await require('../source/extension').activate({ subscriptions });
+    assert.equal(await waitFor(() => calls.includes('show terminal')), true);
+    assert.equal(await waitFor(() => !fs.existsSync(eventPath)), true,
+      'the completion event must be consumed even when the diagnostic PID is unavailable');
+    await new Promise((resolve) => setTimeout(resolve, 2200));
+    assert.deepEqual(calls, ['show notification', 'focus window', 'show terminal']);
+  } finally {
+    for (const subscription of subscriptions) subscription.dispose();
+    delete require.cache[extensionPath];
+    matcher.findMatchingTerminal = originalMatcher;
+    Module._load = originalLoad;
+    if (previousRoot === undefined) delete process.env.LOCAL_AGENT_COMPLETION_NOTIFIER_DATA_ROOT;
+    else process.env.LOCAL_AGENT_COMPLETION_NOTIFIER_DATA_ROOT = previousRoot;
+    if (fs.existsSync(eventPath)) fs.unlinkSync(eventPath);
+    const markerPath = `${eventPath}.reminded`;
+    if (fs.existsSync(markerPath)) fs.unlinkSync(markerPath);
+    fs.rmdirSync(pendingRoot);
+    fs.rmdirSync(dataRoot);
+  }
+});
+
+test('a second matched turn is presented while the first notification stays open', async () => {
+  const dataRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-concurrent-turns-'));
+  const pendingRoot = path.join(dataRoot, 'pending');
+  fs.mkdirSync(pendingRoot);
+  const paths = ['first_turn-a.json', 'second_turn-b.json'].map((name) => path.join(pendingRoot, name));
+  for (const [index, eventPath] of paths.entries()) {
+    fs.writeFileSync(eventPath, JSON.stringify({
+      schemaVersion: 2,
+      id: `thread:turn-${index + 1}`,
+      threadId: 'thread',
+      turnId: `turn-${index + 1}`,
+      cwd: dataRoot,
+      completedAt: new Date().toISOString(),
+      sourceProcesses: [{ pid: 10, parentPid: 0, createdAt: new Date().toISOString() }],
+      title: 'Codex 回合已結束',
+      message: 'Codex 回合已結束，請查看對話結果。',
+    }));
+  }
+
+  let resolveFirst;
+  const firstSelection = new Promise((resolve) => { resolveFirst = resolve; });
+  const messages = [];
+  const focusCalls = [];
+  const terminal = { name: 'Codex source', processId: Promise.resolve(10), show: () => focusCalls.push('terminal') };
+  const subscriptions = [];
+  const vscode = {
+    window: {
+      terminals: [terminal],
+      activeTerminal: terminal,
+      createOutputChannel: () => ({ appendLine() {}, dispose() {} }),
+      showInformationMessage: (message) => {
+        messages.push(message);
+        return messages.length === 1 ? firstSelection : Promise.resolve(undefined);
+      },
+    },
+    workspace: { workspaceFolders: [{ uri: { scheme: 'file', fsPath: dataRoot } }] },
+    commands: { executeCommand: async () => focusCalls.push('window') },
+  };
+  const previousRoot = process.env.LOCAL_AGENT_COMPLETION_NOTIFIER_DATA_ROOT;
+  const originalLoad = Module._load;
+  const matcher = require('../source/terminal-matcher');
+  const originalMatcher = matcher.findMatchingTerminal;
+  const extensionPath = require.resolve('../source/extension');
+  process.env.LOCAL_AGENT_COMPLETION_NOTIFIER_DATA_ROOT = dataRoot;
+  matcher.findMatchingTerminal = async () => terminal;
+  Module._load = function (request, parent, isMain) {
+    if (request === 'vscode') return vscode;
+    return originalLoad.call(this, request, parent, isMain);
+  };
+
+  let activation;
+  try {
+    delete require.cache[extensionPath];
+    activation = require('../source/extension').activate({ subscriptions });
+    assert.equal(await waitFor(() => messages.length >= 1), true);
+    assert.equal(await waitFor(() => messages.length >= 2), true,
+      'the second turn should be presented before the first notification is selected');
+    assert.deepEqual(messages, ['Codex 回合已結束，請查看對話結果。（通知 1）', 'Codex 回合已結束，請查看對話結果。（通知 2）']);
+    await new Promise((resolve) => setTimeout(resolve, 2200));
+    assert.equal(messages.length, 2, 'the next poll must not show either turn twice');
+    assert.deepEqual(focusCalls, []);
+    resolveFirst('切換至此 session terminal');
+    await activation;
+    assert.equal(await waitFor(() => focusCalls.length === 2), true);
+    assert.deepEqual(focusCalls, ['window', 'terminal']);
+    assert.equal(await waitFor(() => paths.every((eventPath) => !fs.existsSync(eventPath))), true);
+  } finally {
+    resolveFirst(undefined);
+    if (activation) await activation.catch(() => {});
+    for (const subscription of subscriptions) subscription.dispose();
+    delete require.cache[extensionPath];
+    matcher.findMatchingTerminal = originalMatcher;
+    Module._load = originalLoad;
+    if (previousRoot === undefined) delete process.env.LOCAL_AGENT_COMPLETION_NOTIFIER_DATA_ROOT;
+    else process.env.LOCAL_AGENT_COMPLETION_NOTIFIER_DATA_ROOT = previousRoot;
+    for (const eventPath of paths) {
+      if (fs.existsSync(eventPath)) fs.unlinkSync(eventPath);
+      if (fs.existsSync(`${eventPath}.reminded`)) fs.unlinkSync(`${eventPath}.reminded`);
+    }
     fs.rmdirSync(pendingRoot);
     fs.rmdirSync(dataRoot);
   }

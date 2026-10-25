@@ -3,9 +3,13 @@
 const FOCUS_ACTION = '聚焦此 VS Code 視窗';
 const TERMINAL_ACTION = '切換至此 session terminal';
 
-async function showCompletionNotification(vscode, event, terminal) {
+function notificationMessage(event, number) {
+  return number === undefined ? event.message : `${event.message}（通知 ${number}）`;
+}
+
+async function showCompletionNotification(vscode, event, terminal, number) {
   const action = terminal ? TERMINAL_ACTION : FOCUS_ACTION;
-  const selected = await vscode.window.showInformationMessage(event.message, action);
+  const selected = await vscode.window.showInformationMessage(notificationMessage(event, number), action);
   if (selected !== action) return false;
 
   if (terminal) {
@@ -23,8 +27,8 @@ async function showCompletionNotification(vscode, event, terminal) {
   return true;
 }
 
-async function showCompletionReminder(vscode, event) {
-  await vscode.window.showInformationMessage(event.message);
+async function showCompletionReminder(vscode, event, number) {
+  await vscode.window.showInformationMessage(notificationMessage(event, number));
   return true;
 }
 

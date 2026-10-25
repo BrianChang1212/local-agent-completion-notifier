@@ -63,15 +63,18 @@ test('keeps the window focus action for legacy v1 notifications', async () => {
   const calls = [];
   const vscode = {
     window: {
-      showInformationMessage: async (_message, action) => action,
+      showInformationMessage: async (message, action) => {
+        calls.push(['message', message]);
+        return action;
+      },
       terminals: [],
     },
     commands: { executeCommand: async (...args) => calls.push(args) },
   };
 
-  await showCompletionNotification(vscode, { message: 'Codex turn completed.' });
+  await showCompletionNotification(vscode, { message: 'Codex turn completed.' }, undefined, 3);
 
-  assert.deepEqual(calls, [['workbench.action.focusWindow']]);
+  assert.deepEqual(calls, [['message', 'Codex turn completed.（通知 3）'], ['workbench.action.focusWindow']]);
   assert.equal(FOCUS_ACTION, '聚焦此 VS Code 視窗');
 });
 
@@ -102,7 +105,7 @@ test('shows an unmatched Kiro reminder without offering a focus or terminal acti
     commands: { executeCommand: async (...args) => calls.push(args) },
   };
 
-  await showCompletionReminder(vscode, { message: 'Kiro 回合已結束，請查看對話結果。' });
+  await showCompletionReminder(vscode, { message: 'Kiro 回合已結束，請查看對話結果。' }, 4);
 
-  assert.deepEqual(calls, [['Kiro 回合已結束，請查看對話結果。']]);
+  assert.deepEqual(calls, [['Kiro 回合已結束，請查看對話結果。（通知 4）']]);
 });

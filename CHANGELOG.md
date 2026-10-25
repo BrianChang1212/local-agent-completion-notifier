@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Display each completed turn while earlier notification actions remain open, with a per-activation notification number so consecutive messages stay distinct in VS Code.
+
 ## 0.3.1
 
 - Routed Codex turn-end notifications through a portable dispatcher that forwards the existing Computer Use notification and queues a process-aware VS Code event.
