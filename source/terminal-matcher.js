@@ -59,7 +59,12 @@ async function findMatchingTerminal(terminals, sourceProcesses, lookupCreationTi
   const candidatePids = [...new Set(terminalPids.filter((pid) => sourceByPid.has(pid)))];
   if (candidatePids.length === 0) return null;
 
-  const liveCreationTimes = await lookupCreationTimes(candidatePids);
+  let liveCreationTimes;
+  try {
+    liveCreationTimes = await lookupCreationTimes(candidatePids);
+  } catch {
+    return null;
+  }
   const matches = terminals.filter((terminal, index) => {
     const pid = terminalPids[index];
     const source = sourceByPid.get(pid);

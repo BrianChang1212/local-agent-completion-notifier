@@ -15,6 +15,95 @@ async function waitFor(predicate) {
   return predicate();
 }
 
+for (const provider of ['Codex', 'Kiro']) {
+  test(`${provider} creation-time lookup failure respects grace, expiry and reminder deduplication`, async (t) => {
+    const dataRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'lookup-failure-'));
+    const pendingRoot = path.join(dataRoot, 'pending');
+    const eventPath = path.join(pendingRoot, 'turn.json');
+    const markerPath = `${eventPath}.reminded`;
+    fs.mkdirSync(pendingRoot);
+    const previousRoot = process.env.LOCAL_AGENT_COMPLETION_NOTIFIER_DATA_ROOT;
+    const extensionPath = require.resolve('../source/extension');
+    t.after(() => {
+      delete require.cache[extensionPath];
+      if (previousRoot === undefined) delete process.env.LOCAL_AGENT_COMPLETION_NOTIFIER_DATA_ROOT;
+      else process.env.LOCAL_AGENT_COMPLETION_NOTIFIER_DATA_ROOT = previousRoot;
+      for (const file of [eventPath, markerPath]) if (fs.existsSync(file)) fs.unlinkSync(file);
+      fs.rmdirSync(pendingRoot);
+      fs.rmdirSync(dataRoot);
+    });
+    process.env.LOCAL_AGENT_COMPLETION_NOTIFIER_DATA_ROOT = dataRoot;
+    const messages = [];
+    const logs = [];
+    const vscode = {
+      window: {
+        terminals: [{ processId: Promise.resolve(42) }],
+        createOutputChannel: () => ({ appendLine: line => logs.push(line), dispose() {} }),
+        showInformationMessage: async (...args) => { messages.push(args); },
+      },
+      workspace: { workspaceFolders: [{ uri: { scheme: 'file', fsPath: dataRoot } }] },
+    };
+    const load = Module._load;
+    t.mock.method(Module, '_load', function (id, ...args) {
+      return id === 'vscode' ? vscode : load.call(this, id, ...args);
+    });
+    t.mock.method(fs, 'watch', () => ({ close() {} }));
+    const matcher = require('../source/terminal-matcher');
+    const match = matcher.findMatchingTerminal;
+    let now = Date.now();
+    const start = now;
+    let delay = 0;
+    const realNow = Date.now;
+    t.mock.method(Date, 'now', () => now ?? realNow());
+    t.mock.method(matcher, 'findMatchingTerminal', (terminals, processes) =>
+      match(terminals, processes, async () => {
+        now += delay;
+        throw new Error('private lookup details');
+      }));
+    delete require.cache[extensionPath];
+    const { activate } = require('../source/extension');
+    async function scan() {
+      const subscriptions = [];
+      try { await activate({ subscriptions }); }
+      finally { for (const item of subscriptions) item.dispose(); }
+    }
+    const event = {
+      ...(provider === 'Kiro'
+        ? { schemaVersion: 3, provider: 'kiro', id: 'kiro:session:turn', sessionId: 'session' }
+        : { schemaVersion: 2, id: 'thread:turn', threadId: 'thread' }),
+      turnId: 'turn', cwd: dataRoot, completedAt: new Date(start).toISOString(),
+      sourceProcesses: [{ pid: 42, parentPid: 1, createdAt: new Date(start - 1000).toISOString() }],
+      title: `${provider} 回合已結束`,
+      message: `${provider} 回合已結束，請查看對話結果。`,
+    };
+    fs.writeFileSync(eventPath, JSON.stringify(event));
+    now = start + 1999;
+    await scan();
+    assert.equal(messages.length, 0);
+    assert.equal(fs.existsSync(markerPath), false);
+    now = start + 2000;
+    await scan();
+    assert.deepEqual(messages, [[`${event.message}（通知 1）`]]);
+    if (provider === 'Codex') {
+      now = undefined;
+      assert.equal(await waitFor(() => !fs.existsSync(eventPath) && !fs.existsSync(markerPath)), true);
+      now = start + 2000;
+    }
+    await scan();
+    assert.equal(messages.length, 1);
+    assert.equal(fs.existsSync(markerPath), provider === 'Kiro');
+    assert.equal(logs.some(line => line.includes('private lookup details')), false);
+
+    fs.writeFileSync(eventPath, JSON.stringify(event));
+    now = start + 599999;
+    delay = 1;
+    await scan();
+    assert.equal(messages.length, 1);
+    assert.equal(fs.existsSync(eventPath), false);
+    assert.equal(fs.existsSync(markerPath), false);
+  });
+}
+
 test('unmatched Codex turn shows one reminder without a terminal action and consumes the event', async () => {
   const dataRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-unmatched-turn-'));
   const pendingRoot = path.join(dataRoot, 'pending');

@@ -59,7 +59,7 @@ test('VSIX verifier accepts a clean package and rejects a personal Windows path'
     ], { encoding: 'utf8' });
     assert.equal(cleanResult.error, undefined, cleanResult.error && cleanResult.error.message);
     assert.equal(cleanResult.status, 0, `${cleanResult.stderr || ''}\n${cleanResult.stdout || ''}`);
-    assert.match(cleanResult.stdout, /Verified brian-chang\.codex-completion-notifier 0\.3\.1/);
+    assert.ok(cleanResult.stdout.includes(`Verified brian-chang.codex-completion-notifier ${expectedManifest.version}:`));
 
     const privateArchive = createFixtureVsix(tempRoot, 'private', 'Local path: C:\\Users\\Example\\project');
     const privateResult = spawnSync('powershell.exe', [

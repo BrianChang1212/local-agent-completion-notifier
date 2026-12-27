@@ -43,6 +43,12 @@ async function activate(context) {
     })();
   };
 
+  const removeExpiredEvent = async (filePath) => {
+    await fs.promises.unlink(filePath);
+    await releaseReminderMarker(fs.promises, filePath);
+    output.appendLine(`Removed expired terminal event: ${path.basename(filePath)}`);
+  };
+
   const scanPending = async () => {
     if (scanRunning) {
       scanRequested = true;
@@ -67,9 +73,7 @@ async function activate(context) {
               continue;
             }
             if (isExpiredSourceEvent(event)) {
-              await fs.promises.unlink(filePath);
-              await releaseReminderMarker(fs.promises, filePath);
-              output.appendLine(`Removed expired terminal event: ${name}`);
+              await removeExpiredEvent(filePath);
               continue;
             }
             if (!isEventForWorkspace(event, vscode.workspace.workspaceFolders || [])) {
@@ -78,6 +82,10 @@ async function activate(context) {
 
             if (event.schemaVersion === 2 || event.schemaVersion === 3) {
               const terminal = await findMatchingTerminal(vscode.window.terminals, event.sourceProcesses);
+              if (isExpiredSourceEvent(event)) {
+                await removeExpiredEvent(filePath);
+                continue;
+              }
               if (!terminal) {
                 if (Date.now() - Date.parse(event.completedAt) < UNMATCHED_FALLBACK_GRACE_MS) {
                   continue;

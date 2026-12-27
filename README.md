@@ -63,7 +63,7 @@ npm test
 npm run package:verify
 ```
 
-The verified VSIX is written to `release/local-agent-completion-notifier-0.3.1.vsix`.
+The verified VSIX is written to `release/local-agent-completion-notifier-0.3.2.vsix`.
 
 ## Event compatibility
 

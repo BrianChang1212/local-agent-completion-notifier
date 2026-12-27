@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.3.2 — 2026-12-27
+
+- Show a single notification without a jump action if terminal identity cannot be verified during the grace period.
 
 - Display each completed turn while earlier notification actions remain open, with a per-activation notification number so consecutive messages stay distinct in VS Code.
 
